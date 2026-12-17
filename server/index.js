@@ -20,6 +20,8 @@ app.post('/api/scan', async (req, res) => {
   }
 });
 
+const cleanSite = (u) => String(u).replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+
 // Build the Excel file from the results the page already has
 app.post('/api/export', async (req, res) => {
   const results = Array.isArray(req.body?.results) ? req.body.results : [];
@@ -33,11 +35,11 @@ app.post('/api/export', async (req, res) => {
   ];
   for (const r of results) {
     for (const e of r.emails || []) {
-      emails.addRow({ website: String(r.url), email: String(e.email), /*page: (e.pages || []).join('\n')*/ });
+      emails.addRow({ website: cleanSite(r.url), email: String(e.email), /*page: (e.pages || []).join('\n')*/ });
     }
   }
 
-  const summary = wb.addWorksheet('Summary');
+  /*const summary = wb.addWorksheet('Summary');
   summary.columns = [
     { header: 'Website', key: 'website', width: 38 },
     { header: 'Status', key: 'status', width: 28 },
@@ -45,10 +47,10 @@ app.post('/api/export', async (req, res) => {
     { header: 'Emails Found', key: 'count', width: 14 },
   ];
   for (const r of results) {
-    summary.addRow({ website: String(r.url), status: String(r.status), pages: Number(r.pages) || 0, count: (r.emails || []).length });
-  }
+    summary.addRow({ website: cleanSite(r.url), status: String(r.status), pages: Number(r.pages) || 0, count: (r.emails || []).length });
+  }*/
 
-  for (const ws of [emails, summary]) {
+  for (const ws of [emails, /*summary */]) {
     const head = ws.getRow(1);
     head.font = { name: 'Arial', bold: true, color: { argb: 'FFFFFFFF' } };
     head.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E78' } };
