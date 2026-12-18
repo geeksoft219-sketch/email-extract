@@ -90,7 +90,7 @@ export default function App() {
   const [showReport, setShowReport] = useState(false);
   const [note, setNote] = useState('');
   const [copied, setCopied] = useState(false);
-  const stopRef = useRef(false);
+  const abortRef = useRef(null); // lets Stop / Reset cancel the running scan
 
   const parsed = useMemo(
     () => [...new Set(text.split(/[\r\n,]+/).map(normalize).filter(Boolean))],
@@ -111,34 +111,63 @@ export default function App() {
       setError('Please enter at least one valid website URL or domain.');
       return;
     }
-    stopRef.current = false;
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setRawResults([]);
     setTotal(urls.length);
     setRunning(true);
 
-    for (const url of urls) {
-      if (stopRef.current) break;
-      setCurrent(url);
-      let result;
-      try {
-        const res = await fetch('/api/scan', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url }),
-        });
-        result = await res.json();
-        if (!res.ok) result = { url, status: result.error || 'Error', pages: 0, emails: [] };
-      } catch {
-        result = { url, status: 'Server not reachable', pages: 0, emails: [] };
+    // One request scans ALL websites in parallel on the server; each result streams back as soon as it is ready.
+    // Results are stored by position so the tables always stay in the same order as the websites entered.
+    const slots = new Array(urls.length).fill(null);
+    const publish = () => setRawResults(slots.filter(Boolean));
+    let aborted = false;
+
+    try {
+      const res = await fetch('/api/scan-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ urls }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok || !res.body) throw new Error('Bad response');
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop(); // the last piece may be an unfinished line
+        let changed = false;
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const { i, ...result } = JSON.parse(line);
+          if (i >= 0 && i < slots.length) slots[i] = result;
+          setCurrent(result.url);
+          changed = true;
+        }
+        if (changed) publish();
       }
-      setRawResults((prev) => [...prev, result]);
+    } catch (err) {
+      aborted = err?.name === 'AbortError';
+    }
+
+    if (abortRef.current !== ctrl) return; // Reset (or a newer run) already took over
+    if (!aborted) {
+      // connection dropped or server returned less than expected: never leave a website without a row
+      urls.forEach((u, i) => { if (!slots[i]) slots[i] = { url: u, status: 'No response from server', pages: 0, emails: [] }; });
+      publish();
     }
     setCurrent('');
     setRunning(false);
   }
 
   function reset() {
-    stopRef.current = true;
+    abortRef.current?.abort();
+    abortRef.current = null;
     setText('');
     setPriority(DEFAULT_PRIORITY);
     setMode('multiple');
@@ -261,7 +290,7 @@ export default function App() {
           <button className="btn-main" onClick={start} disabled={running}>
             {running ? `Scanning… ${rawResults.length}/${total}` : 'Extract Emails'}
           </button>
-          {running && <button className="btn-ghost" onClick={() => (stopRef.current = true)}>Stop</button>}
+          {running && <button className="btn-ghost" onClick={() => abortRef.current?.abort()}>Stop</button>}
           <button className="btn-ghost" onClick={reset}>Reset</button>
           <button className="btn-ghost" onClick={() => setShowReport(true)}>Report Error</button>
         </div>
@@ -271,7 +300,7 @@ export default function App() {
         <div className="card">
           <strong>Scanning… {rawResults.length} / {total} websites done</strong>
           <div className="bar"><div style={{ width: percent + '%' }} /></div>
-          <span className="hint">Now scanning: {current}</span>
+          <span className="hint">Last finished: {current || '—'}</span>
         </div>
       )}
 
