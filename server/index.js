@@ -3,7 +3,7 @@ import ExcelJS from 'exceljs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { normalizeUrl, scanSite, scanMany } from './scanner.js';
+import { normalizeUrl, scanSite } from './scanner.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -18,32 +18,6 @@ app.post('/api/scan', async (req, res) => {
   } catch (err) {
     res.json({ url, status: 'Error: ' + (err?.name || 'unknown'), pages: 0, emails: [] });
   }
-});
-
-// Scan MANY websites in parallel. Each result is streamed back (one JSON per line) the moment it is ready,
-// so the page shows live progress. Closing the connection (Stop / Reset / closing the tab) cancels the scan.
-const MAX_BATCH = 100;
-app.post('/api/scan-batch', async (req, res) => {
-  const list = Array.isArray(req.body?.urls) ? req.body.urls : [];
-  const urls = [...new Set(list.map(normalizeUrl).filter(Boolean))].slice(0, MAX_BATCH);
-  if (!urls.length) return res.status(400).json({ error: 'No valid URLs' });
-
-  const ctrl = new AbortController();
-  res.on('close', () => { if (!res.writableFinished) ctrl.abort(); });
-
-  res.status(200);
-  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('X-Accel-Buffering', 'no'); // tells nginx not to hold the stream back
-  res.flushHeaders();
-
-  await scanMany(urls, {
-    signal: ctrl.signal,
-    onResult: (i, result) => {
-      if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify({ i, ...result }) + '\n');
-    },
-  });
-  if (!res.writableEnded) res.end();
 });
 
 const cleanSite = (u) => String(u).replace(/^https?:\/\//i, '').replace(/\/+$/, '');
