@@ -34,6 +34,10 @@ app.post('/api/export', async (req, res) => {
     //{ header: 'Found On Page', key: 'page', width: 60 },
   ];
   for (const r of results) {
+    const list = r.emails || [];
+    if (!list.length) {
+      emails.addRow({ website: cleanSite(r.url), email: '', /*page: String(r.status)*/ });
+    }
     for (const e of r.emails || []) {
       emails.addRow({ website: cleanSite(r.url), email: String(e.email), /*page: (e.pages || []).join('\n')*/ });
     }
