@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { DEFAULT_PRIORITY, applyPriority, chipKind } from './priority.js';
 
 const MAX_SITES = 50;
+const CONCURRENCY = 6; // websites scanned at once (browsers allow ~6 connections per server)
 // Change this to your own address: "Report Error" opens an email to it
 const REPORT_EMAIL = 'support@example.com';
 
@@ -85,12 +86,12 @@ export default function App() {
   const [rawResults, setRawResults] = useState([]);
   const [running, setRunning] = useState(false);
   const [total, setTotal] = useState(0);
-  const [current, setCurrent] = useState('');
+  const [current, setCurrent] = useState([]);
   const [error, setError] = useState('');
   const [showReport, setShowReport] = useState(false);
   const [note, setNote] = useState('');
   const [copied, setCopied] = useState(false);
-  const stopRef = useRef(false);
+  const abortRef = useRef(null);
 
   const parsed = useMemo(
     () => [...new Set(text.split(/[\r\n,]+/).map(normalize).filter(Boolean))],
@@ -111,40 +112,53 @@ export default function App() {
       setError('Please enter at least one valid website URL or domain.');
       return;
     }
-    stopRef.current = false;
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setRawResults([]);
     setTotal(urls.length);
     setRunning(true);
 
-    for (const url of urls) {
-      if (stopRef.current) break;
-      setCurrent(url);
-      let result;
-      try {
-        const res = await fetch('/api/scan', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url }),
-        });
-        result = await res.json();
-        if (!res.ok) result = { url, status: result.error || 'Error', pages: 0, emails: [] };
-      } catch {
-        result = { url, status: 'Server not reachable', pages: 0, emails: [] };
+    const done = []; // kept in input order
+    let next = 0;
+    const worker = async () => {
+      while (next < urls.length && !ctrl.signal.aborted) {
+        const i = next++;
+        const url = urls[i];
+        setCurrent((c) => [...c, url]);
+        let result;
+        try {
+          const res = await fetch('/api/scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url }),
+            signal: ctrl.signal,
+          });
+          result = await res.json();
+          if (!res.ok) result = { url, status: result.error || 'Error', pages: 0, emails: [] };
+        } catch {
+          if (ctrl.signal.aborted) return;
+          result = { url, status: 'Server not reachable', pages: 0, emails: [] };
+        }
+        done[i] = result;
+        setRawResults(done.filter(Boolean));
+        setCurrent((c) => c.filter((u) => u !== url));
       }
-      setRawResults((prev) => [...prev, result]);
-    }
-    setCurrent('');
+    };
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    if (abortRef.current !== ctrl) return; // reset or restarted meanwhile
+    setCurrent([]);
     setRunning(false);
   }
 
   function reset() {
-    stopRef.current = true;
+    abortRef.current?.abort();
+    abortRef.current = null;
     setText('');
     setPriority(DEFAULT_PRIORITY);
     setMode('multiple');
     setRawResults([]);
     setTotal(0);
-    setCurrent('');
+    setCurrent([]);
     setError('');
     setRunning(false);
   }
@@ -261,7 +275,7 @@ export default function App() {
           <button className="btn-main" onClick={start} disabled={running}>
             {running ? `Scanning… ${rawResults.length}/${total}` : 'Extract Emails'}
           </button>
-          {running && <button className="btn-ghost" onClick={() => (stopRef.current = true)}>Stop</button>}
+          {running && <button className="btn-ghost" onClick={() => abortRef.current?.abort()}>Stop</button>}
           <button className="btn-ghost" onClick={reset}>Reset</button>
           <button className="btn-ghost" onClick={() => setShowReport(true)}>Report Error</button>
         </div>
@@ -271,7 +285,7 @@ export default function App() {
         <div className="card">
           <strong>Scanning… {rawResults.length} / {total} websites done</strong>
           <div className="bar"><div style={{ width: percent + '%' }} /></div>
-          <span className="hint">Now scanning: {current}</span>
+          <span className="hint">Now scanning: {current.join(', ')}</span>
         </div>
       )}
 

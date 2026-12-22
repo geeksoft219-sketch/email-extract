@@ -4,18 +4,21 @@ import net from 'node:net';
 
 const UA = 'Mozilla/5.0 (compatible; DemoEmailExtractor/1.0)';
 const MAX_PAGES = 6;
-const DELAY_MS = 500; // pause between requests: be polite to servers
+const PAGE_CONCURRENCY = 3;    // parallel requests to ONE site (keep low to stay polite)
+const REQUEST_TIMEOUT = 7000;
+const ROBOTS_TIMEOUT = 3000;
+const SITE_BUDGET = 15000;     // hard time limit per website
+const MAX_BYTES = 1_500_000;
 const CONTACT_WORDS = ['contact', 'about', 'team', 'support', 'help', 'career', 'reach', 'connect', 'enquir', 'inquir', 'touch', 'company', 'privacy'];
 const COMMON_PATHS = ['/contact', '/contact-us', '/about', '/about-us', '/support'];
 const BAD_SUFFIX = ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.css', '.js', '.woff', '.woff2'];
 const BAD_DOMAINS = ['example.com', 'domain.com', 'sentry.io', 'yourdomain.com', 'email.com'];
 
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 const EMAIL_EXACT = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/;
-const OBFUSCATED_RE = /([A-Za-z0-9._%+-]+)\s*[[({]\s*at\s*[\])}]\s*([A-Za-z0-9-]+(?:\s*[[({]\s*dot\s*[\])}]\s*[A-Za-z0-9-]+)+)/gi;
+const OBFUSCATED_RE = /(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)\s*[[({]\s*at\s*[\])}]\s*([A-Za-z0-9-]+(?:\s*[[({]\s*dot\s*[\])}]\s*[A-Za-z0-9-]+)+)/gi;
 const DOT_RE = /\s*[[({]\s*dot\s*[\])}]\s*/gi;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const bare = (host) => host.toLowerCase().replace(/^www\./, '');
 
 /** "softtechlab.com" -> "https://softtechlab.com". Returns null if it is not a usable URL. */
@@ -47,6 +50,17 @@ function isPrivateIp(ip) {
   return v === '::1' || v === '::' || /^f[cd]/.test(v) || /^fe[89ab]/.test(v);
 }
 
+const dnsCache = new Map(); // host -> { at, promise }
+function resolveHost(host) {
+  const hit = dnsCache.get(host);
+  if (hit && Date.now() - hit.at < 60_000) return hit.promise;
+  const promise = dns.lookup(host, { all: true });
+  if (dnsCache.size > 1000) dnsCache.clear();
+  dnsCache.set(host, { at: Date.now(), promise });
+  promise.catch(() => dnsCache.delete(host));
+  return promise;
+}
+
 async function assertPublic(hostname) {
   if (process.env.ALLOW_PRIVATE === '1') return; // for local testing only
   const host = hostname.replace(/^\[|\]$/g, '');
@@ -54,14 +68,27 @@ async function assertPublic(hostname) {
     if (isPrivateIp(host)) throw new Error('blocked');
     return;
   }
-  const addrs = await dns.lookup(host, { all: true });
+  const addrs = await resolveHost(host);
   if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) throw new Error('blocked');
 }
 
 /* ---------- Fetching ---------- */
-async function fetchText(url, hops = 0) {
+async function readCapped(res) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body) {
+    chunks.push(chunk);
+    size += chunk.length;
+    if (size >= MAX_BYTES) break; // stop downloading huge pages
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function fetchText(url, deadline, timeout = REQUEST_TIMEOUT, hops = 0) {
+  const ms = Math.min(timeout, deadline - Date.now());
+  if (ms <= 0) return null;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 10000);
+  const timer = setTimeout(() => ctrl.abort(), ms);
   try {
     const u = new URL(url);
     if (!['http:', 'https:'].includes(u.protocol)) return null;
@@ -71,15 +98,16 @@ async function fetchText(url, hops = 0) {
       redirect: 'manual', // follow redirects ourselves so each hop is safety-checked
       signal: ctrl.signal,
     });
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      const loc = res.headers.get('location');
-      if (!loc || hops >= 4) return null;
-      return await fetchText(new URL(loc, url).href, hops + 1);
-    }
-    if (!res.ok) return null;
     const type = res.headers.get('content-type') || '';
-    if (!type.includes('html') && !type.includes('text')) return null;
-    return { text: (await res.text()).slice(0, 2_000_000), url };
+    if (res.ok && res.body && (type.includes('html') || type.includes('text'))) {
+      return { text: await readCapped(res), url };
+    }
+    await res.body?.cancel(); // free the connection
+    const loc = res.headers.get('location');
+    if ([301, 302, 303, 307, 308].includes(res.status) && loc && hops < 4) {
+      return await fetchText(new URL(loc, url).href, deadline, timeout, hops + 1);
+    }
+    return null;
   } catch {
     return null;
   } finally {
@@ -87,8 +115,8 @@ async function fetchText(url, hops = 0) {
   }
 }
 
-async function loadDisallowed(origin) {
-  const page = await fetchText(origin + '/robots.txt');
+async function loadDisallowed(origin, deadline) {
+  const page = await fetchText(origin + '/robots.txt', deadline, ROBOTS_TIMEOUT);
   if (!page) return [];
   const rules = [];
   let applies = false;
@@ -116,8 +144,7 @@ function decodeCloudflare(hex) {
   return out;
 }
 
-export function extractEmails(html) {
-  const $ = cheerio.load(html);
+export function extractEmails(html, $ = cheerio.load(html)) {
   const found = [];
 
   // mailto: links
@@ -137,6 +164,7 @@ export function extractEmails(html) {
   });
 
   // plain emails in source + visible text
+  $('body *').append(' '); // otherwise "info@x.com</p><p>Phone" is read as "info@x.comphone"
   const text = $.text();
   for (const source of [html, text]) found.push(...(source.match(EMAIL_RE) || []));
 
@@ -148,20 +176,20 @@ export function extractEmails(html) {
     e = e.replace(/^[\s.,;:<>()[\]"']+|[\s.,;:<>()[\]"']+$/g, '').toLowerCase();
     if (!e || e.length > 254 || !EMAIL_EXACT.test(e)) continue;
     if (BAD_SUFFIX.some((s) => e.endsWith(s))) continue;
-    if (BAD_DOMAINS.some((d) => e.endsWith('@' + d))) continue;
+    if (BAD_DOMAINS.some((d) => e.endsWith('@' + d) || e.endsWith('.' + d))) continue;
     clean.add(e);
   }
   return [...clean];
 }
 
-function findLinks(html, baseUrl) {
-  const $ = cheerio.load(html);
+function findLinks($, baseUrl) {
   const links = new Set();
   $('a[href]').each((_, a) => {
     const href = ($(a).attr('href') || '').trim();
     if (!href || /^(#|mailto:|tel:|javascript:)/i.test(href)) return;
     try {
       const u = new URL(href, baseUrl);
+      u.hash = '';
       if (['http:', 'https:'].includes(u.protocol)) links.add(u.href);
     } catch { /* ignore bad link */ }
   });
@@ -169,54 +197,92 @@ function findLinks(html, baseUrl) {
 }
 
 /* ---------- Scan one website ---------- */
+// Lower number = more likely to list an email (order of CONTACT_WORDS)
+const linkRank = (link) => {
+  const p = new URL(link).pathname.toLowerCase();
+  return CONTACT_WORDS.findIndex((w) => p.includes(w));
+};
+
+// Home page, with www / http fallbacks for sites that only answer on one of them
+async function openHome(startUrl, deadline) {
+  const alt = new URL(startUrl);
+  alt.hostname = alt.hostname.startsWith('www.') ? alt.hostname.slice(4) : 'www.' + alt.hostname;
+  const http = new URL(startUrl);
+  http.protocol = 'http:';
+  for (const url of new Set([startUrl, alt.href, http.href])) {
+    const page = await fetchText(url, deadline);
+    if (page) return page;
+  }
+  return null;
+}
+
 export async function scanSite(startUrl) {
   const start = new URL(startUrl);
-  const origin = start.origin;
-  const host = bare(start.hostname);
+  const deadline = Date.now() + SITE_BUDGET;
+  const fail = (status) => ({ url: startUrl, status, pages: 0, emails: [] });
 
   try {
     await assertPublic(start.hostname);
   } catch {
-    return { url: startUrl, status: 'Blocked (private or unknown address)', pages: 0, emails: [] };
+    // the bare domain may not resolve while www does
+    try { await assertPublic('www.' + start.hostname); } catch { return fail('Blocked (private or unknown address)'); }
   }
 
-  const disallowed = await loadDisallowed(origin);
-  const queue = [startUrl, ...COMMON_PATHS.map((p) => origin + p)];
-  const seen = new Set();
+  const disallowed = await loadDisallowed(start.origin, deadline);
+  if (!allowed(startUrl, disallowed)) return fail('Blocked by robots.txt');
+
+  const home = await openHome(startUrl, deadline);
+  if (!home) return fail('Could not open site'); // no point trying other pages
+
+  const { origin, hostname } = new URL(home.url); // address after redirects
+  const host = bare(hostname);
+  const rules = origin === start.origin ? disallowed : await loadDisallowed(origin, deadline);
   const found = new Map(); // email -> Set(pages)
   let scanned = 0;
 
-  while (queue.length && scanned < MAX_PAGES) {
-    const url = queue.shift().split('#')[0];
-    if (seen.has(url)) continue;
-    seen.add(url);
-    if (!allowed(url, disallowed)) continue;
-
-    const page = await fetchText(url);
-    await sleep(DELAY_MS);
-    if (!page) continue;
+  const collect = (page, $) => {
     scanned++;
-
-    for (const email of extractEmails(page.text)) {
+    for (const email of extractEmails(page.text, $)) {
       if (!found.has(email)) found.set(email, new Set());
-      found.get(email).add(url);
+      found.get(email).add(page.url);
     }
+  };
 
-    // On the home page, discover contact-style links on the same domain
-    if (scanned === 1) {
-      for (const link of findLinks(page.text, page.url)) {
-        const u = new URL(link);
-        if (bare(u.hostname) === host && CONTACT_WORDS.some((w) => u.pathname.toLowerCase().includes(w))) {
-          queue.push(link);
-        }
+  const $home = cheerio.load(home.text);
+  const links = findLinks($home, home.url)
+    .filter((l) => bare(new URL(l).hostname) === host && linkRank(l) >= 0)
+    .sort((a, b) => linkRank(a) - linkRank(b));
+  collect(home, $home);
+
+  // Real links from the site first; guessed paths only fill the remaining slots
+  const key = (u) => u.replace(/\/+$/, '');
+  const seen = new Set([key(startUrl), key(home.url)]);
+  const queue = [...links, ...COMMON_PATHS.map((p) => origin + p)].filter((u) => {
+    if (seen.has(key(u)) || !allowed(u, rules)) return false;
+    seen.add(key(u));
+    return true;
+  });
+
+  const visited = new Set([key(home.url)]);
+  let active = 0;
+  const worker = async () => {
+    while (queue.length && scanned + active < MAX_PAGES && Date.now() < deadline) {
+      const url = queue.shift();
+      active++;
+      const page = await fetchText(url, deadline);
+      active--;
+      // several URLs can redirect to the same page: count it once
+      if (page && !visited.has(key(page.url))) {
+        visited.add(key(page.url));
+        collect(page);
       }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: PAGE_CONCURRENCY }, worker));
 
   const emails = [...found.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([email, pages]) => ({ email, pages: [...pages] }));
 
-  if (scanned === 0) return { url: startUrl, status: 'Could not open site', pages: 0, emails: [] };
   return { url: startUrl, status: emails.length ? 'OK' : 'No emails found', pages: scanned, emails };
 }

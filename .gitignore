@@ -1,5 +1,3 @@
 /node_modules
 /dist
-/server_backup
-/src_backup
 .env
