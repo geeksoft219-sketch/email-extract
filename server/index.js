@@ -9,40 +9,15 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 app.use(express.json({ limit: '5mb' }));
 
-// Scan all websites in one request. The server runs many in parallel (a browser only allows ~6
-// requests at once) and sends each result back as soon as it is ready, one JSON object per line.
-const SITE_CONCURRENCY = Number(process.env.SITE_CONCURRENCY) || 20;
-const MAX_SITES = 50;
-
-async function scanOne(raw) {
-  const url = normalizeUrl(raw);
-  if (!url) return { url: String(raw), status: 'Invalid URL', pages: 0, emails: [] };
+// Scan ONE website (the React page calls this once per site so it can show live progress)
+app.post('/api/scan', async (req, res) => {
+  const url = normalizeUrl(req.body?.url);
+  if (!url) return res.status(400).json({ error: 'Invalid URL' });
   try {
-    return await scanSite(url);
+    res.json(await scanSite(url));
   } catch (err) {
-    return { url, status: 'Error: ' + (err?.name || 'unknown'), pages: 0, emails: [] };
+    res.json({ url, status: 'Error: ' + (err?.name || 'unknown'), pages: 0, emails: [] });
   }
-}
-
-app.post('/api/scan-batch', async (req, res) => {
-  const urls = Array.isArray(req.body?.urls) ? req.body.urls.slice(0, MAX_SITES) : [];
-  res.writeHead(200, {
-    'Content-Type': 'application/x-ndjson; charset=utf-8',
-    'Cache-Control': 'no-cache, no-transform',
-    'X-Accel-Buffering': 'no', // stop nginx from holding back the live results
-  });
-  let next = 0;
-  let closed = false;
-  res.on('close', () => (closed = true)); // Stop / Reset: don't start more sites
-  const worker = async () => {
-    while (next < urls.length && !closed) {
-      const index = next++;
-      const result = await scanOne(urls[index]);
-      if (!closed) res.write(JSON.stringify({ index, result }) + '\n');
-    }
-  };
-  await Promise.all(Array.from({ length: SITE_CONCURRENCY }, worker));
-  res.end();
 });
 
 const cleanSite = (u) => String(u).replace(/^https?:\/\//i, '').replace(/\/+$/, '');

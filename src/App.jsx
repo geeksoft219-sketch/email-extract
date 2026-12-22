@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { DEFAULT_PRIORITY, applyPriority, chipKind } from './priority.js';
 
 const MAX_SITES = 50;
+const CONCURRENCY = 6; // websites scanned at once (browsers allow ~6 connections per server)
 // Change this to your own address: "Report Error" opens an email to it
 const REPORT_EMAIL = 'support@example.com';
 
@@ -85,6 +86,7 @@ export default function App() {
   const [rawResults, setRawResults] = useState([]);
   const [running, setRunning] = useState(false);
   const [total, setTotal] = useState(0);
+  const [current, setCurrent] = useState([]);
   const [error, setError] = useState('');
   const [showReport, setShowReport] = useState(false);
   const [note, setNote] = useState('');
@@ -117,34 +119,34 @@ export default function App() {
     setRunning(true);
 
     const done = []; // kept in input order
-    try {
-      const res = await fetch('/api/scan-batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ urls }),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) throw new Error('Server error');
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = '';
-      for (;;) {
-        const { value, done: finished } = await reader.read();
-        if (finished) break;
-        const lines = (buffer + value).split('\n');
-        buffer = lines.pop(); // last piece may be an incomplete line
-        for (const line of lines) {
-          const { index, result } = JSON.parse(line);
-          done[index] = result;
+    let next = 0;
+    const worker = async () => {
+      while (next < urls.length && !ctrl.signal.aborted) {
+        const i = next++;
+        const url = urls[i];
+        setCurrent((c) => [...c, url]);
+        let result;
+        try {
+          const res = await fetch('/api/scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url }),
+            signal: ctrl.signal,
+          });
+          result = await res.json();
+          if (!res.ok) result = { url, status: result.error || 'Error', pages: 0, emails: [] };
+        } catch {
+          if (ctrl.signal.aborted) return;
+          result = { url, status: 'Server not reachable', pages: 0, emails: [] };
         }
-        if (!ctrl.signal.aborted) setRawResults(done.filter(Boolean));
+        done[i] = result;
+        setRawResults(done.filter(Boolean));
+        setCurrent((c) => c.filter((u) => u !== url));
       }
-    } catch { /* stopped, or connection lost: handled below */ }
-
-    // connection lost: keep every website in the list so it still reaches the Excel file
-    if (!ctrl.signal.aborted && urls.some((_, i) => !done[i])) {
-      setRawResults(urls.map((url, i) => done[i] || { url, status: 'Server not reachable', pages: 0, emails: [] }));
-    }
+    };
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
     if (abortRef.current !== ctrl) return; // reset or restarted meanwhile
+    setCurrent([]);
     setRunning(false);
   }
 
@@ -156,6 +158,7 @@ export default function App() {
     setMode('multiple');
     setRawResults([]);
     setTotal(0);
+    setCurrent([]);
     setError('');
     setRunning(false);
   }
@@ -282,7 +285,7 @@ export default function App() {
         <div className="card">
           <strong>Scanning… {rawResults.length} / {total} websites done</strong>
           <div className="bar"><div style={{ width: percent + '%' }} /></div>
-          <span className="hint">Results appear as each website finishes</span>
+          <span className="hint">Now scanning: {current.join(', ')}</span>
         </div>
       )}
 
