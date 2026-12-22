@@ -34,7 +34,9 @@ app.post('/api/export', async (req, res) => {
     //{ header: 'Found On Page', key: 'page', width: 60 },
   ];
   for (const r of results) {
-    for (const e of r.emails || []) {
+    // No email (site did not open / nothing found): keep the website with a blank cell to fill manually
+    const list = r.emails?.length ? r.emails : [{ email: '' }];
+    for (const e of list) {
       emails.addRow({ website: cleanSite(r.url), email: String(e.email), /*page: (e.pages || []).join('\n')*/ });
     }
   }
