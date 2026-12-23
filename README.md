@@ -21,6 +21,7 @@ Paste URLs / domains (one per line) -> Extract Emails -> Download Excel (.xlsx).
 3. Extraction mode: Single Email ID (best one per website) or Multiple Email ID (all, best first)
 - Extract Emails / Stop / Reset / Report Error (set REPORT_EMAIL at the top of src/App.jsx)
 - Changing priority or mode re-sorts the results instantly, and the Excel file uses the same order.
+- The scanner checks up to 8 pages per site, prioritizes contact/about pages, and discovers relevant links from pages it scans. It reads fetched HTML, so emails rendered only by client-side JavaScript may not be found.
 
 ## Files
 - src/App.jsx          React page (full UI)

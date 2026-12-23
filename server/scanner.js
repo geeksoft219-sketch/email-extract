@@ -3,7 +3,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 
 const UA = 'Mozilla/5.0 (compatible; DemoEmailExtractor/1.0)';
-const MAX_PAGES = 6;
+const MAX_PAGES = 8;
 const PAGE_CONCURRENCY = 3;    // parallel requests to ONE site (keep low to stay polite)
 const REQUEST_TIMEOUT = 7000;
 const ROBOTS_TIMEOUT = 3000;
@@ -254,7 +254,7 @@ export async function scanSite(startUrl) {
     .sort((a, b) => linkRank(a) - linkRank(b));
   collect(home, $home);
 
-  // Real links from the site first; guessed paths only fill the remaining slots
+  // Prefer real links, then common paths; continue discovering relevant links while crawling.
   const key = (u) => u.replace(/\/+$/, '');
   const seen = new Set([key(startUrl), key(home.url)]);
   const queue = [...links, ...COMMON_PATHS.map((p) => origin + p)].filter((u) => {
@@ -264,21 +264,28 @@ export async function scanSite(startUrl) {
   });
 
   const visited = new Set([key(home.url)]);
-  let active = 0;
-  const worker = async () => {
-    while (queue.length && scanned + active < MAX_PAGES && Date.now() < deadline) {
-      const url = queue.shift();
-      active++;
-      const page = await fetchText(url, deadline);
-      active--;
-      // several URLs can redirect to the same page: count it once
-      if (page && !visited.has(key(page.url))) {
-        visited.add(key(page.url));
-        collect(page);
-      }
+  let attempted = 1;
+  while (queue.length && attempted < MAX_PAGES && Date.now() < deadline) {
+    const batch = queue.splice(0, Math.min(PAGE_CONCURRENCY, MAX_PAGES - attempted));
+    attempted += batch.length;
+    const pages = await Promise.all(batch.map((url) => fetchText(url, deadline)));
+    for (const page of pages) {
+      // Several URLs can redirect to the same page: count it once.
+      if (!page || visited.has(key(page.url))) continue;
+      visited.add(key(page.url));
+      const $page = cheerio.load(page.text);
+      collect(page, $page);
+      const moreLinks = findLinks($page, page.url)
+        .filter((link) => bare(new URL(link).hostname) === host && linkRank(link) >= 0)
+        .filter((link) => {
+          if (seen.has(key(link)) || !allowed(link, rules)) return false;
+          seen.add(key(link));
+          return true;
+        });
+      queue.push(...moreLinks);
     }
-  };
-  await Promise.all(Array.from({ length: PAGE_CONCURRENCY }, worker));
+    queue.sort((a, b) => linkRank(a) - linkRank(b));
+  }
 
   const emails = [...found.entries()]
     .sort(([a], [b]) => a.localeCompare(b))

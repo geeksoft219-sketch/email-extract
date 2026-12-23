@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "concurrently -k -n server,client \"node server/index.js\" \"vite\"",
     "build": "vite build",
+    "test": "node --test",
     "start": "node server/index.js"
   },
   "dependencies": {
@@ -19,5 +20,8 @@
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
     "vite": "^5.4.11"
+  },
+  "allowScripts": {
+    "esbuild@0.21.5": true
   }
 }
